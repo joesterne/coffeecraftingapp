@@ -1,6 +1,8 @@
 import io
+import json
 import os
 import tempfile
+from pathlib import Path
 
 import streamlit as st
 from google import genai
@@ -27,15 +29,66 @@ Keep answers practical and concise. Prefer grams, ratios, temperatures, and brew
 If you are unsure, say what extra detail or camera angle would help.
 """
 
-BREW_METHODS = [
-    "V60",
-    "Chemex",
-    "French Press",
-    "AeroPress",
-    "Espresso",
-    "Cold Brew",
-    "Drip Machine",
-]
+METHOD_PRESETS = {
+    "V60": {
+        "brew_method": "V60",
+        "coffee_dose": 20,
+        "target_output": 320,
+        "water_temp": 205,
+        "brew_time": 180,
+        "grind_size": "Medium-Fine",
+    },
+    "Chemex": {
+        "brew_method": "Chemex",
+        "coffee_dose": 32,
+        "target_output": 512,
+        "water_temp": 203,
+        "brew_time": 300,
+        "grind_size": "Medium-Coarse",
+    },
+    "French Press": {
+        "brew_method": "French Press",
+        "coffee_dose": 30,
+        "target_output": 480,
+        "water_temp": 200,
+        "brew_time": 240,
+        "grind_size": "Coarse",
+    },
+    "AeroPress": {
+        "brew_method": "AeroPress",
+        "coffee_dose": 17,
+        "target_output": 250,
+        "water_temp": 200,
+        "brew_time": 120,
+        "grind_size": "Fine",
+    },
+    "Espresso": {
+        "brew_method": "Espresso",
+        "coffee_dose": 18,
+        "target_output": 36,
+        "water_temp": 200,
+        "brew_time": 30,
+        "grind_size": "Extra Fine",
+    },
+    "Cold Brew": {
+        "brew_method": "Cold Brew",
+        "coffee_dose": 80,
+        "target_output": 800,
+        "water_temp": 70,
+        "brew_time": 43200,
+        "grind_size": "Coarse",
+    },
+    "Drip Machine": {
+        "brew_method": "Drip Machine",
+        "coffee_dose": 24,
+        "target_output": 400,
+        "water_temp": 200,
+        "brew_time": 300,
+        "grind_size": "Medium",
+    },
+}
+
+BREW_METHODS = list(METHOD_PRESETS.keys())
 
 GRIND_SIZES = [
     "Extra Fine",
@@ -47,14 +100,96 @@ GRIND_SIZES = [
     "Extra Coarse",
 ]
 
-DEFAULT_STATE = {
-    "brew_method": "V60",
-    "coffee_dose": 20,
-    "target_output": 320,
-    "water_temp": 202,
-    "brew_time": 180,
-    "grind_size": "Medium",
-}
+DEFAULT_STATE = METHOD_PRESETS["V60"].copy()
+PRESET_KEYS = tuple(DEFAULT_STATE.keys())
+CUSTOM_PRESET_PLACEHOLDER = "Select a custom preset"
+
+APP_FILE = Path(__file__).resolve()
+PROJECT_ROOT = (
+    APP_FILE.parents[2]
+    if APP_FILE.parent.name == "bin" and APP_FILE.parent.parent.name == "venv"
+    else APP_FILE.parent
+)
+PRESET_FILE = PROJECT_ROOT / "coffee_presets.json"
+
+
+def coerce_int(value, fallback):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def normalize_preset(preset):
+    method = preset.get("brew_method", DEFAULT_STATE["brew_method"])
+    if method not in METHOD_PRESETS:
+        method = DEFAULT_STATE["brew_method"]
+
+    defaults = METHOD_PRESETS[method].copy()
+    normalized = defaults.copy()
+    normalized["coffee_dose"] = max(8, min(100, coerce_int(preset.get("coffee_dose"), defaults["coffee_dose"])))
+    normalized["target_output"] = max(
+        10, min(1200, coerce_int(preset.get("target_output"), defaults["target_output"]))
+    )
+    normalized["water_temp"] = max(35, min(212, coerce_int(preset.get("water_temp"), defaults["water_temp"])))
+    normalized["brew_time"] = max(15, min(86400, coerce_int(preset.get("brew_time"), defaults["brew_time"])))
+
+    grind_size = preset.get("grind_size", defaults["grind_size"])
+    normalized["grind_size"] = grind_size if grind_size in GRIND_SIZES else defaults["grind_size"]
+
+    return normalized
+
+
+def load_custom_presets():
+    if not PRESET_FILE.exists():
+        return {}
+
+    try:
+        raw_data = json.loads(PRESET_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    if not isinstance(raw_data, dict):
+        return {}
+
+    custom_presets = {}
+
+    for name, preset in raw_data.items():
+        if isinstance(name, str) and name.strip() and isinstance(preset, dict):
+            custom_presets[name.strip()] = normalize_preset(preset)
+
+    return custom_presets
+
+
+def save_custom_presets(custom_presets):
+    PRESET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PRESET_FILE.write_text(json.dumps(custom_presets, indent=2))
+
+
+def snapshot_current_preset():
+    return {key: st.session_state[key] for key in PRESET_KEYS}
+
+
+def apply_preset(preset):
+    normalized_preset = normalize_preset(preset)
+
+    for key, value in normalized_preset.items():
+        st.session_state[key] = value
+
+
+def apply_method_default():
+    apply_preset(METHOD_PRESETS[st.session_state.brew_method])
+    st.session_state.custom_preset_choice = CUSTOM_PRESET_PLACEHOLDER
+
+
+def brew_time_control_config(method):
+    if method == "Espresso":
+        return {"label": "Target shot time (sec)", "min": 15, "max": 60, "step": 1}
+
+    if method == "Cold Brew":
+        return {"label": "Steep time (sec)", "min": 1800, "max": 86400, "step": 900}
+
+    return {"label": "Target brew time (sec)", "min": 20, "max": 480, "step": 5}
 
 
 def initialize_session_state():
@@ -65,9 +200,24 @@ def initialize_session_state():
     if "messages" not in st.session_state:
         st.session_state.messages = []
 
+    if "custom_presets" not in st.session_state:
+        st.session_state.custom_presets = load_custom_presets()
 
-def format_seconds(total_seconds):
-    minutes, seconds = divmod(total_seconds, 60)
+    if "custom_preset_choice" not in st.session_state:
+        st.session_state.custom_preset_choice = CUSTOM_PRESET_PLACEHOLDER
+
+    if "preset_message" not in st.session_state:
+        st.session_state.preset_message = None
+
+
+def format_duration(total_seconds):
+    total_seconds = max(0, int(total_seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+
+    if hours:
+        return f"{hours}h {minutes}m"
+
     return f"{minutes}:{seconds:02d}"
 
 
@@ -115,7 +265,7 @@ def brew_summary(brew_setup):
         f"{brew_setup['target_output']} g {output_label} • "
         f"1:{brew_setup['ratio']:.1f} • "
         f"{brew_setup['water_temp']} F ({brew_setup['water_temp_c']} C) • "
-        f"{format_seconds(brew_setup['brew_time'])} • "
+        f"{format_duration(brew_setup['brew_time'])} • "
         f"{brew_setup['grind_size']} grind"
     )
 
@@ -214,7 +364,7 @@ Current brew setup:
 - {output_label}: {brew_setup['target_output']} g
 - Ratio: 1:{brew_setup['ratio']:.1f}
 - Water temperature: {brew_setup['water_temp']} F ({brew_setup['water_temp_c']} C)
-- Target brew time: {format_seconds(brew_setup['brew_time'])}
+- Target brew time: {format_duration(brew_setup['brew_time'])}
 - Grind size: {brew_setup['grind_size']}
 
 Latest user request:
@@ -282,15 +432,60 @@ st.markdown(
 
 with st.sidebar:
     st.header("Brew Setup")
-    st.selectbox("Brew method", BREW_METHODS, key="brew_method")
-    st.slider("Coffee dose (g)", min_value=8, max_value=40, key="coffee_dose")
+
+    if st.session_state.preset_message:
+        st.success(st.session_state.preset_message)
+        st.session_state.preset_message = None
+
+    st.caption("Changing the brew method loads that method's built-in preset.")
+    st.selectbox("Brew method", BREW_METHODS, key="brew_method", on_change=apply_method_default)
+
+    if st.button(f"Reset to {st.session_state.brew_method} preset", use_container_width=True):
+        apply_method_default()
+        st.rerun()
+
+    st.subheader("Custom Presets")
+    custom_preset_options = [CUSTOM_PRESET_PLACEHOLDER] + sorted(st.session_state.custom_presets)
+
+    if st.session_state.custom_preset_choice not in custom_preset_options:
+        st.session_state.custom_preset_choice = CUSTOM_PRESET_PLACEHOLDER
+
+    st.selectbox("Saved presets", custom_preset_options, key="custom_preset_choice")
+    selected_custom_preset = st.session_state.custom_preset_choice
+    custom_preset_selected = selected_custom_preset != CUSTOM_PRESET_PLACEHOLDER
+
+    apply_col, delete_col = st.columns(2)
+
+    if apply_col.button("Apply", use_container_width=True, disabled=not custom_preset_selected):
+        apply_preset(st.session_state.custom_presets[selected_custom_preset])
+        st.rerun()
+
+    if delete_col.button("Delete", use_container_width=True, disabled=not custom_preset_selected):
+        del st.session_state.custom_presets[selected_custom_preset]
+        save_custom_presets(st.session_state.custom_presets)
+        st.session_state.custom_preset_choice = CUSTOM_PRESET_PLACEHOLDER
+        st.session_state.preset_message = f"Deleted preset '{selected_custom_preset}'."
+        st.rerun()
+
+    st.slider("Coffee dose (g)", min_value=8, max_value=100, key="coffee_dose")
 
     output_label = (
         "Target yield (g)" if st.session_state.brew_method == "Espresso" else "Water amount (g/ml)"
     )
-    st.slider(output_label, min_value=20, max_value=700, step=5, key="target_output")
-    st.slider("Water temperature (F)", min_value=175, max_value=212, key="water_temp")
-    st.slider("Target brew time (sec)", min_value=20, max_value=480, step=5, key="brew_time")
+    st.slider(output_label, min_value=10, max_value=1200, step=5, key="target_output")
+    st.slider("Water temperature (F)", min_value=35, max_value=212, key="water_temp")
+
+    brew_time_config = brew_time_control_config(st.session_state.brew_method)
+    st.session_state.brew_time = max(
+        brew_time_config["min"], min(brew_time_config["max"], int(st.session_state.brew_time))
+    )
+    st.slider(
+        brew_time_config["label"],
+        min_value=brew_time_config["min"],
+        max_value=brew_time_config["max"],
+        step=brew_time_config["step"],
+        key="brew_time",
+    )
     st.select_slider("Grind size", options=GRIND_SIZES, key="grind_size")
 
     current_brew_setup = build_brew_setup()
@@ -298,8 +493,25 @@ with st.sidebar:
     st.metric(ratio_label, f"1:{current_brew_setup['ratio']:.1f}")
     st.caption(
         f"{current_brew_setup['water_temp']} F is about {current_brew_setup['water_temp_c']} C. "
-        f"Target time: {format_seconds(current_brew_setup['brew_time'])}."
+        f"Target time: {format_duration(current_brew_setup['brew_time'])}."
     )
+
+    with st.form("save_preset_form", clear_on_submit=True):
+        preset_name = st.text_input("Save current setup as", placeholder="Weekday V60")
+        save_preset = st.form_submit_button("Save custom preset", use_container_width=True)
+
+    if save_preset:
+        cleaned_name = preset_name.strip()
+
+        if cleaned_name:
+            action_word = "Updated" if cleaned_name in st.session_state.custom_presets else "Saved"
+            st.session_state.custom_presets[cleaned_name] = snapshot_current_preset()
+            save_custom_presets(st.session_state.custom_presets)
+            st.session_state.custom_preset_choice = cleaned_name
+            st.session_state.preset_message = f"{action_word} preset '{cleaned_name}'."
+            st.rerun()
+        else:
+            st.warning("Give your preset a name before saving it.")
 
     if st.button("Clear chat history", use_container_width=True):
         st.session_state.messages = []
