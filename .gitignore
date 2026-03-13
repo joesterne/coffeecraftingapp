@@ -1,0 +1,6 @@
+coffee-crafter-ai/venv/
+coffee-crafter-ai/.streamlit/secrets.toml
+coffee-crafter-ai/coffee_presets.json
+coffee-crafter-ai/__pycache__/
+coffee-crafter-ai/.pytest_cache/
+.DS_Store
